@@ -1,5 +1,5 @@
 diff --git a/kernel/feature/selinux_hide.c b/kernel/feature/selinux_hide.c
-index ca8d762..d52bb7e 100644
+index ca8d762..df64657 100644
 --- a/kernel/feature/selinux_hide.c
 +++ b/kernel/feature/selinux_hide.c
 @@ -1,5 +1,12 @@
@@ -85,25 +85,37 @@ index ca8d762..d52bb7e 100644
  #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0) || defined(KSU_COMPAT_HAS_SELINUX_POLICY_STRUCT)
      length = security_context_to_sid_with_policy(backup_sepolicy, buf, size, &sid, SECSID_NULL, GFP_KERNEL, NULL, NULL);
      if (length) {
-@@ -384,6 +430,17 @@ static ssize_t my_write_access(struct file *file, char *buf, size_t size)
+@@ -334,6 +380,15 @@ static ssize_t my_write_access(struct file *file, char *buf, size_t size)
+     sconlen = strlen(scon);
+     tconlen = strlen(tcon);
+ 
++    // Hidden userdebug types must not be considered valid access contexts.
++    if (ksu_selinux_context_has_type(scon, sconlen, "su") ||
++        ksu_selinux_context_has_type(scon, sconlen, "adbroot") ||
++        ksu_selinux_context_has_type(tcon, tconlen, "su") ||
++        ksu_selinux_context_has_type(tcon, tconlen, "adbroot")) {
++        length = -EINVAL;
++        goto out;
++    }
++
+ #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0) || defined(KSU_COMPAT_HAS_SELINUX_POLICY_STRUCT)
+     length =
+         security_context_to_sid_with_policy(backup_sepolicy, scon, sconlen, &ssid, SECSID_NULL, GFP_KERNEL, NULL, NULL);
+@@ -384,6 +439,13 @@ static ssize_t my_write_access(struct file *file, char *buf, size_t size)
      ksu_security_compute_av_user(backup_policydb, backup_sidtab, ssid, tsid, tclass, &avd);
  #endif
  
-+    // Do not expose userdebug-policy privileges to app access queries.
-+    // These are only read-side oracles; actual kernel enforcement is untouched.
-+    if (ksu_selinux_context_has_type(tcon, tconlen, "su") ||
-+        ksu_selinux_context_has_type(tcon, tconlen, "adbroot")) {
-+        avd.allowed = 0;
-+    } else if (tclass == SECCLASS_PROCESS &&
-+               ksu_selinux_context_has_type(scon, sconlen, "system_server") &&
-+               ksu_selinux_context_has_type(tcon, tconlen, "system_server")) {
++    // Hide the userdebug-policy system_server execmem rule from app access queries.
++    // This is only a read-side oracle; actual kernel enforcement is untouched.
++    if (tclass == SECCLASS_PROCESS &&
++        ksu_selinux_context_has_type(scon, sconlen, "system_server") &&
++        ksu_selinux_context_has_type(tcon, tconlen, "system_server"))
 +        avd.allowed &= ~PROCESS__EXECMEM;
-+    }
 +
      // stock reads 1; a loader load_policy may have bumped the backup before we load
      avd.seqno = 1;
      length = scnprintf(buf, SIMPLE_TRANSACTION_LIMIT, "%x %x %x %x %u %x", avd.allowed, 0xffffffff, avd.auditallow,
-@@ -469,6 +526,11 @@ int __nocfi ksu_handle_selinux_setprocattr(struct task_struct *p, char *name, vo
+@@ -469,6 +531,11 @@ int __nocfi ksu_handle_selinux_setprocattr(struct task_struct *p, char *name, vo
      if (error)
          return error;
  
@@ -115,7 +127,7 @@ index ca8d762..d52bb7e 100644
      /* Obtain a SID for the context, if one was specified. */
      if (size && str[0] && str[0] != '\n') {
          if (str[size - 1] == '\n') {
-@@ -549,6 +611,161 @@ call_orig:
+@@ -549,6 +616,161 @@ call_orig:
  #endif
  }
  
@@ -277,7 +289,7 @@ index ca8d762..d52bb7e 100644
  typedef int (*sel_open_handle_status_fn)(struct inode *inode, struct file *filp);
  static sel_open_handle_status_fn orig_sel_open_handle_status, *sel_open_handle_status_slot;
  static int my_sel_open_handle_status(struct inode *inode, struct file *filp)
-@@ -635,6 +852,10 @@ static void ksu_selinux_hide_unhook()
+@@ -635,6 +857,10 @@ static void ksu_selinux_hide_unhook()
  #else
      stop_machine(ksu_unregister_setprocattr_lsm_hook, NULL, NULL);
  #endif
@@ -288,7 +300,7 @@ index ca8d762..d52bb7e 100644
  }
  
  extern void ksu_register_setprocattr_lsm_hook();
-@@ -665,6 +886,10 @@ static int ksu_selinux_hide_enable()
+@@ -665,6 +891,10 @@ static int ksu_selinux_hide_enable()
      }
  #endif
  
@@ -299,7 +311,7 @@ index ca8d762..d52bb7e 100644
  #ifndef KSU_COMPAT_HAS_SUSFS_FEATURE_SELINUX_HIDE
      hook_selinux_status_open();
  #endif
-@@ -823,6 +1048,16 @@ out:
+@@ -823,6 +1053,16 @@ out:
      stop_machine(ksu_register_setprocattr_lsm_hook, NULL, NULL);
  #endif // #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)
  
@@ -316,7 +328,7 @@ index ca8d762..d52bb7e 100644
  #endif // #ifndef KSU_COMPAT_HAS_SUSFS_FEATURE_SELINUX_HIDE
  
      return 0;
-@@ -944,7 +1179,7 @@ void ksu_selinux_hide_drop_backup_if_unused()
+@@ -944,7 +1184,7 @@ void ksu_selinux_hide_drop_backup_if_unused()
  {
      mutex_lock(&selinux_hide_mutex);
  #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0) || defined(KSU_COMPAT_HAS_SELINUX_POLICY_STRUCT)
@@ -325,7 +337,7 @@ index ca8d762..d52bb7e 100644
          pr_info("selinux_hide is not enabled - drop backup_sepolicy\n");
          sidtab_destroy(backup_sepolicy->sidtab);
          kfree(backup_sepolicy->sidtab);
-@@ -952,7 +1187,7 @@ void ksu_selinux_hide_drop_backup_if_unused()
+@@ -952,7 +1192,7 @@ void ksu_selinux_hide_drop_backup_if_unused()
          backup_sepolicy = NULL;
      }
  #elif defined(KSU_COMPAT_USE_SELINUX_STATE)
@@ -334,7 +346,7 @@ index ca8d762..d52bb7e 100644
          pr_info("selinux_hide is not enabled - drop backup_policydb\n");
          sidtab_destroy(backup_sidtab);
          kfree(backup_sidtab);
-@@ -962,7 +1197,7 @@ void ksu_selinux_hide_drop_backup_if_unused()
+@@ -962,7 +1202,7 @@ void ksu_selinux_hide_drop_backup_if_unused()
          backup_sidtab = NULL;
      }
  #else
