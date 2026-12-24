@@ -26,6 +26,10 @@ on:
         description: "Coconutat kernel branch (empty = latest LineageOS with SuSFS)"
         required: false
         default: ""
+      kernel_commit:
+        description: "Optional exact Coconutat kernel commit (overrides the branch tip for the build)"
+        required: false
+        default: ""
       root:
         description: "Root solution (bakasu = control build identical to Coconutat's, never published)"
         type: choice
@@ -198,7 +202,7 @@ jobs:
         # All Xiaomi SDM845 devices with a per-device config in the Coconutat tree.
         # beryllium=POCO F1, dipper=Mi 8, equuleus=Mi 8 Pro, polaris=Mi MIX 2S,
         # perseus=Mi MIX 3, ursa=Mi 8 Explorer Edition.
-        device: [beryllium, dipper, equuleus, polaris, perseus, ursa]
+        device: [dipper]
     env:
       DEVICE: ${{ matrix.device }}
       ORIGINSU_TAG: ${{ needs.check.outputs.tag }}
@@ -235,7 +239,14 @@ jobs:
 
       - name: Clone kernel
         run: |
-          git clone --depth=1 -b "$KERNEL_BRANCH" "https://github.com/${KERNEL_REPO}.git" "$KERNEL_DIR"
+          if [ -n "${{ inputs.kernel_commit }}" ]; then
+            git init "$KERNEL_DIR"
+            git -C "$KERNEL_DIR" remote add origin "https://github.com/${KERNEL_REPO}.git"
+            git -C "$KERNEL_DIR" fetch --depth=1 origin "${{ inputs.kernel_commit }}"
+            git -C "$KERNEL_DIR" checkout FETCH_HEAD
+          else
+            git clone --depth=1 -b "$KERNEL_BRANCH" "https://github.com/${KERNEL_REPO}.git" "$KERNEL_DIR"
+          fi
           echo "KERNEL_COMMIT=$(git -C "$KERNEL_DIR" rev-parse --short HEAD)" >> "$GITHUB_ENV"
 
       - name: Download AOSP Clang r547379
@@ -553,6 +564,15 @@ jobs:
           PY
           fi
           sed -i 's/\$(KSU_COMMIT_SHA)-dirty/$(KSU_COMMIT_SHA)/' KernelSU/kernel/Kbuild 2>/dev/null || true
+
+      - name: Apply SELinux inode_setxattr hide patch
+        working-directory: ${{ env.KERNEL_DIR }}
+        run: |
+          PATCH="$GITHUB_WORKSPACE/patches/originsu-4.9-selinux-inode-setxattr.patch"
+          git -C KernelSU apply "$PATCH"
+          grep -q 'my_selinux_inode_setxattr' KernelSU/kernel/feature/selinux_hide.c \
+            || { echo "::error::inode_setxattr hook patch missing"; exit 1; }
+          echo "-> OriginSU selinux_hide inode_setxattr patch applied"
 
       - name: Generate kernel config
         working-directory: ${{ env.KERNEL_DIR }}

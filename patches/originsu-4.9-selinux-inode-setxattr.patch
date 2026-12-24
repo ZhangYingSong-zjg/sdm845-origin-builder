@@ -1,0 +1,258 @@
+diff --git a/kernel/feature/selinux_hide.c b/kernel/feature/selinux_hide.c
+index ca8d762..9c6b179 100644
+--- a/kernel/feature/selinux_hide.c
++++ b/kernel/feature/selinux_hide.c
+@@ -1,5 +1,12 @@
+ #include "selinux_hide.h"
+ #include <linux/cred.h>
++#include <linux/audit.h>
++#include <linux/capability.h>
++#include <linux/dcache.h>
++#include <linux/lsm_audit.h>
++#include <linux/security.h>
++#include <linux/user_namespace.h>
++#include <linux/xattr.h>
+ #include <linux/cpu.h>
+ #include <linux/memory.h>
+ #include <linux/uaccess.h>
+@@ -56,6 +63,7 @@ static DEFINE_MUTEX(selinux_hide_mutex);
+ __maybe_static bool ksu_selinux_hide_enabled __read_mostly = false;
+ // remove static in susfs
+ __maybe_static bool ksu_selinux_hide_running __read_mostly = false;
++static bool ksu_selinux_hide_keep_backup __read_mostly = false;
+ 
+ #ifdef KSU_COMPAT_USE_STATIC_KEY
+ // We should talk to you, susfs
+@@ -217,9 +225,11 @@ static write_op_fn orig_context_write, orig_access_write;
+     (LINUX_VERSION_CODE < KERNEL_VERSION(5, 10, 0) && !defined(KSU_COMPAT_USE_SELINUX_STATE))
+ #define ksu_avc_has_perm_compat(...) avc_has_perm(__VA_ARGS__)
+ #define ksu_security_bounded_transition_compat(...) security_bounded_transition(__VA_ARGS__)
++#define ksu_security_validate_transition_compat(...) security_validate_transition(__VA_ARGS__)
+ #else
+ #define ksu_avc_has_perm_compat(...) avc_has_perm(&selinux_state, __VA_ARGS__)
+ #define ksu_security_bounded_transition_compat(...) security_bounded_transition(&selinux_state, __VA_ARGS__)
++#define ksu_security_validate_transition_compat(...) security_validate_transition(&selinux_state, __VA_ARGS__)
+ #endif
+ 
+ #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 18, 0)
+@@ -549,6 +559,154 @@ call_orig:
+ #endif
+ }
+ 
++/*
++ * inode_setxattr hiding, ported to the 4.9 SELinux layout.
++ *
++ * The 4.9 tree has no ksu_lsm_hook() helper and its SELinux hook list uses
++ * security_hook_heads + list_head.  Patch the SELinux inode_setxattr entry
++ * directly, in the same way the setprocattr hook above is installed.
++ *
++ * KernelSU-only contexts exist in the live policy but not in the original
++ * (backup) policy.  Validating the requested context against both policies
++ * makes such a context return -EINVAL instead of -EACCES at relabelto,
++ * which is what leaks their existence to app_zygote.
++ */
++#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 10, 0) &&                                                                   \
++    (LINUX_VERSION_CODE >= KERNEL_VERSION(4, 2, 0) || defined(KSU_COMPAT_HAS_LIST_OF_LSM_HOOKS))
++typedef int (*inode_setxattr_fn)(struct dentry *dentry, const char *name, const void *value, size_t size, int flags);
++static inode_setxattr_fn ksu_orig_selinux_inode_setxattr;
++static uintptr_t selinux_inode_setxattr_hook_ptr = 0;
++static int (*inode_doinit_with_dentry_fn)(struct inode *inode, struct dentry *dentry);
++
++static int __nocfi my_selinux_inode_setxattr(struct dentry *dentry, const char *name, const void *value, size_t size,
++                                             int flags)
++{
++    struct inode *inode = d_backing_inode(dentry);
++    struct inode_security_struct *isec;
++    struct superblock_security_struct *sbsec;
++    struct common_audit_data ad;
++    u32 sid = current_sid(), newsid, backup_sid;
++    int rc, live_rc;
++
++    if (likely(current_uid().val < 10000) || strcmp(name, XATTR_NAME_SELINUX))
++        goto call_orig;
++
++    // Keep native force parsing for callers with CAP_MAC_ADMIN
++    if (!cap_capable(current_cred(), &init_user_ns, CAP_MAC_ADMIN, SECURITY_CAP_NOAUDIT))
++        goto call_orig;
++
++    sbsec = inode->i_sb->s_security;
++    if (!(sbsec->flags & SBLABEL_MNT))
++        return -EOPNOTSUPP;
++
++    if (!inode_owner_or_capable(inode))
++        return -EPERM;
++
++    isec = selinux_inode(inode);
++    if (!isec)
++        goto call_orig;
++    // Match backing_inode_security: keep old label if reload fails
++    if (READ_ONCE(isec->initialized) != LABEL_INITIALIZED) {
++        if (!inode_doinit_with_dentry_fn)
++            goto call_orig;
++        inode_doinit_with_dentry_fn(inode, dentry);
++    }
++
++    ad.type = LSM_AUDIT_DATA_DENTRY;
++    ad.u.dentry = dentry;
++    rc = ksu_avc_has_perm_compat(sid, isec->sid, isec->sclass, FILE__RELABELFROM, &ad);
++    if (rc)
++        return rc;
++
++    /*
++     * ksu_security_context_to_sid() checks the live policy with the first
++     * (policydb/sidtab) pair and the backup policy with the second pair.
++     * Its return value is the backup-policy result and orig_rc_p receives
++     * the live-policy result; orig_sid_p receives the live-policy SID.
++     */
++    rc = ksu_security_context_to_sid(&policydb, sidtab_ptr, backup_policydb, backup_sidtab, value, size,
++                                     &backup_sid, SECSID_NULL, GFP_KERNEL, &newsid, &live_rc);
++    if (rc || live_rc) {
++        if (rc == -EINVAL || live_rc == -EINVAL) {
++            struct audit_buffer *ab;
++            size_t audit_size = value ? size : 0;
++
++            // Strip only final NUL so embedded NUL bytes remain in audit log
++            if (audit_size && ((const char *)value)[audit_size - 1] == '\0')
++                audit_size--;
++            ab = audit_log_start(current->audit_context, GFP_ATOMIC, AUDIT_SELINUX_ERR);
++            if (ab) {
++                audit_log_format(ab, "op=setxattr invalid_context=");
++                audit_log_n_untrustedstring(ab, value, audit_size);
++                audit_log_end(ab);
++            }
++            return -EINVAL;
++        }
++        return rc ? rc : live_rc;
++    }
++
++    rc = ksu_avc_has_perm_compat(sid, newsid, isec->sclass, FILE__RELABELTO, &ad);
++    if (rc)
++        return rc;
++    rc = ksu_security_validate_transition_compat(isec->sid, newsid, sid, isec->sclass);
++    if (rc)
++        return rc;
++    return ksu_avc_has_perm_compat(newsid, sbsec->sid, SECCLASS_FILESYSTEM, FILESYSTEM__ASSOCIATE, &ad);
++
++call_orig:
++    return ksu_orig_selinux_inode_setxattr(dentry, name, value, size, flags);
++}
++
++static int ksu_hook_selinux_inode_setxattr_legacy(void)
++{
++    struct security_hook_list *hp;
++    int ret = -ENOENT;
++
++    inode_doinit_with_dentry_fn = ksu_resolve_symbol_for_functable_hook("inode_doinit_with_dentry");
++    if (!inode_doinit_with_dentry_fn)
++        pr_warn("selinux_hide: inode_doinit_with_dentry not found\n");
++
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 17, 0) || defined(KSU_COMPAT_HLIST_FOR_SECURITY_HOOK_LIST)
++    hlist_for_each_entry(hp, &security_hook_heads.inode_setxattr, list)
++#else
++    list_for_each_entry(hp, &security_hook_heads.inode_setxattr, list)
++#endif
++    {
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 11, 0) || defined(KSU_COMPAT_REQUIRE_PROVIDE_LSM_NAME)
++        if (strcmp("selinux", hp->lsm))
++            continue;
++#endif
++        selinux_inode_setxattr_hook_ptr = (unsigned long)&hp->hook.inode_setxattr;
++        ksu_orig_selinux_inode_setxattr = hp->hook.inode_setxattr;
++        inode_setxattr_fn my_setxattr = my_selinux_inode_setxattr;
++        ret = ksu_patch_text(&hp->hook.inode_setxattr, &my_setxattr, sizeof(my_setxattr),
++                             KSU_PATCH_TEXT_FLUSH_DCACHE);
++        if (ret) {
++            pr_err("selinux_hide: init: patch_text selinux inode_setxattr err: %d\n", ret);
++            ksu_orig_selinux_inode_setxattr = NULL;
++            selinux_inode_setxattr_hook_ptr = 0;
++            return ret;
++        }
++        return 0;
++    }
++
++    pr_err("selinux_hide: selinux inode_setxattr hook not found\n");
++    return ret;
++}
++
++static void ksu_unhook_selinux_inode_setxattr_legacy(void)
++{
++    if (ksu_orig_selinux_inode_setxattr && selinux_inode_setxattr_hook_ptr) {
++        int ret = ksu_patch_text((void *)selinux_inode_setxattr_hook_ptr, &ksu_orig_selinux_inode_setxattr,
++                                 sizeof(ksu_orig_selinux_inode_setxattr), KSU_PATCH_TEXT_FLUSH_DCACHE);
++        if (ret)
++            pr_err("selinux_hide: exit: patch_text inode_setxattr err: %d\n", ret);
++        ksu_orig_selinux_inode_setxattr = NULL;
++        selinux_inode_setxattr_hook_ptr = 0;
++    }
++}
++#endif
++
+ typedef int (*sel_open_handle_status_fn)(struct inode *inode, struct file *filp);
+ static sel_open_handle_status_fn orig_sel_open_handle_status, *sel_open_handle_status_slot;
+ static int my_sel_open_handle_status(struct inode *inode, struct file *filp)
+@@ -635,6 +793,10 @@ static void ksu_selinux_hide_unhook()
+ #else
+     stop_machine(ksu_unregister_setprocattr_lsm_hook, NULL, NULL);
+ #endif
++#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 10, 0) &&                                                                   \
++    (LINUX_VERSION_CODE >= KERNEL_VERSION(4, 2, 0) || defined(KSU_COMPAT_HAS_LIST_OF_LSM_HOOKS))
++    ksu_unhook_selinux_inode_setxattr_legacy();
++#endif
+ }
+ 
+ extern void ksu_register_setprocattr_lsm_hook();
+@@ -665,6 +827,10 @@ static int ksu_selinux_hide_enable()
+     }
+ #endif
+ 
++    // The inode_setxattr hook needs the backup policy while it is installed;
++    // also keep it across a failed enable attempt so a retry can succeed.
++    ksu_selinux_hide_keep_backup = true;
++
+ #ifndef KSU_COMPAT_HAS_SUSFS_FEATURE_SELINUX_HIDE
+     hook_selinux_status_open();
+ #endif
+@@ -823,6 +989,16 @@ out:
+     stop_machine(ksu_register_setprocattr_lsm_hook, NULL, NULL);
+ #endif // #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)
+ 
++#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 10, 0) &&                                                                   \
++    (LINUX_VERSION_CODE >= KERNEL_VERSION(4, 2, 0) || defined(KSU_COMPAT_HAS_LIST_OF_LSM_HOOKS))
++    ret = ksu_hook_selinux_inode_setxattr_legacy();
++    if (ret) {
++        // Best effort: keep the existing selinux_hide hooks working even if
++        // this extra hook cannot be installed.
++        pr_warn("selinux_hide: init: inode_setxattr hook not installed: %d\n", ret);
++    }
++#endif
++
+ #endif // #ifndef KSU_COMPAT_HAS_SUSFS_FEATURE_SELINUX_HIDE
+ 
+     return 0;
+@@ -944,7 +1120,7 @@ void ksu_selinux_hide_drop_backup_if_unused()
+ {
+     mutex_lock(&selinux_hide_mutex);
+ #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0) || defined(KSU_COMPAT_HAS_SELINUX_POLICY_STRUCT)
+-    if (!ksu_selinux_hide_running && backup_sepolicy) {
++    if (!ksu_selinux_hide_keep_backup && backup_sepolicy) {
+         pr_info("selinux_hide is not enabled - drop backup_sepolicy\n");
+         sidtab_destroy(backup_sepolicy->sidtab);
+         kfree(backup_sepolicy->sidtab);
+@@ -952,7 +1128,7 @@ void ksu_selinux_hide_drop_backup_if_unused()
+         backup_sepolicy = NULL;
+     }
+ #elif defined(KSU_COMPAT_USE_SELINUX_STATE)
+-    if (!ksu_selinux_hide_running && backup_policydb && backup_sidtab) {
++    if (!ksu_selinux_hide_keep_backup && backup_policydb && backup_sidtab) {
+         pr_info("selinux_hide is not enabled - drop backup_policydb\n");
+         sidtab_destroy(backup_sidtab);
+         kfree(backup_sidtab);
+@@ -962,7 +1138,7 @@ void ksu_selinux_hide_drop_backup_if_unused()
+         backup_sidtab = NULL;
+     }
+ #else
+-    if (!ksu_selinux_hide_running && backup_policydb && backup_sidtab) {
++    if (!ksu_selinux_hide_keep_backup && backup_policydb && backup_sidtab) {
+         sidtab_destroy(backup_sidtab);
+         kfree(backup_sidtab);
+         ksu_destroy_policydb(backup_policydb);
