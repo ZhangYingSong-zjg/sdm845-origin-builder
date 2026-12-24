@@ -225,6 +225,9 @@ jobs:
       CONFIG_BUILD_ARM64_DT_OVERLAY: "y"
 
     steps:
+      - name: Checkout builder repository
+        uses: actions/checkout@v4
+
       - name: Free disk space
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
