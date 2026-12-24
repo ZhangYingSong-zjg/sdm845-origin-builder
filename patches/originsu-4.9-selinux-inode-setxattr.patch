@@ -1,5 +1,5 @@
 diff --git a/kernel/feature/selinux_hide.c b/kernel/feature/selinux_hide.c
-index ca8d762..9c6b179 100644
+index ca8d762..2b1d3d0 100644
 --- a/kernel/feature/selinux_hide.c
 +++ b/kernel/feature/selinux_hide.c
 @@ -1,5 +1,12 @@
@@ -35,7 +35,7 @@ index ca8d762..9c6b179 100644
  #endif
  
  #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 18, 0)
-@@ -549,6 +559,154 @@ call_orig:
+@@ -549,6 +559,155 @@ call_orig:
  #endif
  }
  
@@ -65,8 +65,8 @@ index ca8d762..9c6b179 100644
 +    struct inode_security_struct *isec;
 +    struct superblock_security_struct *sbsec;
 +    struct common_audit_data ad;
-+    u32 sid = current_sid(), newsid, backup_sid;
-+    int rc, live_rc;
++    u32 sid = current_sid(), newsid = 0, backup_sid = 0;
++    int rc, live_rc = 0;
 +
 +    if (likely(current_uid().val < 10000) || strcmp(name, XATTR_NAME_SELINUX))
 +        goto call_orig;
@@ -167,6 +167,7 @@ index ca8d762..9c6b179 100644
 +            selinux_inode_setxattr_hook_ptr = 0;
 +            return ret;
 +        }
++        pr_info("selinux_hide: init: inode_setxattr hook installed\n");
 +        return 0;
 +    }
 +
@@ -190,7 +191,7 @@ index ca8d762..9c6b179 100644
  typedef int (*sel_open_handle_status_fn)(struct inode *inode, struct file *filp);
  static sel_open_handle_status_fn orig_sel_open_handle_status, *sel_open_handle_status_slot;
  static int my_sel_open_handle_status(struct inode *inode, struct file *filp)
-@@ -635,6 +793,10 @@ static void ksu_selinux_hide_unhook()
+@@ -635,6 +794,10 @@ static void ksu_selinux_hide_unhook()
  #else
      stop_machine(ksu_unregister_setprocattr_lsm_hook, NULL, NULL);
  #endif
@@ -201,7 +202,7 @@ index ca8d762..9c6b179 100644
  }
  
  extern void ksu_register_setprocattr_lsm_hook();
-@@ -665,6 +827,10 @@ static int ksu_selinux_hide_enable()
+@@ -665,6 +828,10 @@ static int ksu_selinux_hide_enable()
      }
  #endif
  
@@ -212,7 +213,7 @@ index ca8d762..9c6b179 100644
  #ifndef KSU_COMPAT_HAS_SUSFS_FEATURE_SELINUX_HIDE
      hook_selinux_status_open();
  #endif
-@@ -823,6 +989,16 @@ out:
+@@ -823,6 +990,16 @@ out:
      stop_machine(ksu_register_setprocattr_lsm_hook, NULL, NULL);
  #endif // #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)
  
@@ -229,7 +230,7 @@ index ca8d762..9c6b179 100644
  #endif // #ifndef KSU_COMPAT_HAS_SUSFS_FEATURE_SELINUX_HIDE
  
      return 0;
-@@ -944,7 +1120,7 @@ void ksu_selinux_hide_drop_backup_if_unused()
+@@ -944,7 +1121,7 @@ void ksu_selinux_hide_drop_backup_if_unused()
  {
      mutex_lock(&selinux_hide_mutex);
  #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0) || defined(KSU_COMPAT_HAS_SELINUX_POLICY_STRUCT)
@@ -238,7 +239,7 @@ index ca8d762..9c6b179 100644
          pr_info("selinux_hide is not enabled - drop backup_sepolicy\n");
          sidtab_destroy(backup_sepolicy->sidtab);
          kfree(backup_sepolicy->sidtab);
-@@ -952,7 +1128,7 @@ void ksu_selinux_hide_drop_backup_if_unused()
+@@ -952,7 +1129,7 @@ void ksu_selinux_hide_drop_backup_if_unused()
          backup_sepolicy = NULL;
      }
  #elif defined(KSU_COMPAT_USE_SELINUX_STATE)
@@ -247,7 +248,7 @@ index ca8d762..9c6b179 100644
          pr_info("selinux_hide is not enabled - drop backup_policydb\n");
          sidtab_destroy(backup_sidtab);
          kfree(backup_sidtab);
-@@ -962,7 +1138,7 @@ void ksu_selinux_hide_drop_backup_if_unused()
+@@ -962,7 +1139,7 @@ void ksu_selinux_hide_drop_backup_if_unused()
          backup_sidtab = NULL;
      }
  #else
