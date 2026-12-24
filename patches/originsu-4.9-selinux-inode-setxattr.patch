@@ -1,5 +1,5 @@
 diff --git a/kernel/feature/selinux_hide.c b/kernel/feature/selinux_hide.c
-index ca8d762..2b1d3d0 100644
+index ca8d762..da16e63 100644
 --- a/kernel/feature/selinux_hide.c
 +++ b/kernel/feature/selinux_hide.c
 @@ -1,5 +1,12 @@
@@ -35,7 +35,7 @@ index ca8d762..2b1d3d0 100644
  #endif
  
  #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 18, 0)
-@@ -549,6 +559,155 @@ call_orig:
+@@ -549,6 +559,188 @@ call_orig:
  #endif
  }
  
@@ -57,6 +57,34 @@ index ca8d762..2b1d3d0 100644
 +static inode_setxattr_fn ksu_orig_selinux_inode_setxattr;
 +static uintptr_t selinux_inode_setxattr_hook_ptr = 0;
 +static int (*inode_doinit_with_dentry_fn)(struct inode *inode, struct dentry *dentry);
++
++static bool ksu_selinux_context_has_type(const void *value, size_t size, const char *type)
++{
++    const char *s = value;
++    size_t i = 0, tlen = strlen(type);
++
++    if (!s || !size)
++        return false;
++
++    // user
++    while (i < size && s[i] && s[i] != ':')
++        i++;
++    if (i >= size || s[i] != ':')
++        return false;
++    i++;
++
++    // role
++    while (i < size && s[i] && s[i] != ':')
++        i++;
++    if (i >= size || s[i] != ':')
++        return false;
++    i++;
++
++    if (i + tlen > size || strncmp(s + i, type, tlen))
++        return false;
++
++    return i + tlen == size || s[i + tlen] == ':' || s[i + tlen] == '\0';
++}
 +
 +static int __nocfi my_selinux_inode_setxattr(struct dentry *dentry, const char *name, const void *value, size_t size,
 +                                             int flags)
@@ -97,6 +125,11 @@ index ca8d762..2b1d3d0 100644
 +    rc = ksu_avc_has_perm_compat(sid, isec->sid, isec->sclass, FILE__RELABELFROM, &ad);
 +    if (rc)
 +        return rc;
++
++    // This userdebug ROM's original policy still carries the privileged
++    // adbroot domain. Hide it from app relabel probes as well.
++    if (ksu_selinux_context_has_type(value, size, "adbroot"))
++        return -EINVAL;
 +
 +    /*
 +     * ksu_security_context_to_sid() checks the live policy with the first
@@ -191,7 +224,7 @@ index ca8d762..2b1d3d0 100644
  typedef int (*sel_open_handle_status_fn)(struct inode *inode, struct file *filp);
  static sel_open_handle_status_fn orig_sel_open_handle_status, *sel_open_handle_status_slot;
  static int my_sel_open_handle_status(struct inode *inode, struct file *filp)
-@@ -635,6 +794,10 @@ static void ksu_selinux_hide_unhook()
+@@ -635,6 +827,10 @@ static void ksu_selinux_hide_unhook()
  #else
      stop_machine(ksu_unregister_setprocattr_lsm_hook, NULL, NULL);
  #endif
@@ -202,7 +235,7 @@ index ca8d762..2b1d3d0 100644
  }
  
  extern void ksu_register_setprocattr_lsm_hook();
-@@ -665,6 +828,10 @@ static int ksu_selinux_hide_enable()
+@@ -665,6 +861,10 @@ static int ksu_selinux_hide_enable()
      }
  #endif
  
@@ -213,7 +246,7 @@ index ca8d762..2b1d3d0 100644
  #ifndef KSU_COMPAT_HAS_SUSFS_FEATURE_SELINUX_HIDE
      hook_selinux_status_open();
  #endif
-@@ -823,6 +990,16 @@ out:
+@@ -823,6 +1023,16 @@ out:
      stop_machine(ksu_register_setprocattr_lsm_hook, NULL, NULL);
  #endif // #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)
  
@@ -230,7 +263,7 @@ index ca8d762..2b1d3d0 100644
  #endif // #ifndef KSU_COMPAT_HAS_SUSFS_FEATURE_SELINUX_HIDE
  
      return 0;
-@@ -944,7 +1121,7 @@ void ksu_selinux_hide_drop_backup_if_unused()
+@@ -944,7 +1154,7 @@ void ksu_selinux_hide_drop_backup_if_unused()
  {
      mutex_lock(&selinux_hide_mutex);
  #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0) || defined(KSU_COMPAT_HAS_SELINUX_POLICY_STRUCT)
@@ -239,7 +272,7 @@ index ca8d762..2b1d3d0 100644
          pr_info("selinux_hide is not enabled - drop backup_sepolicy\n");
          sidtab_destroy(backup_sepolicy->sidtab);
          kfree(backup_sepolicy->sidtab);
-@@ -952,7 +1129,7 @@ void ksu_selinux_hide_drop_backup_if_unused()
+@@ -952,7 +1162,7 @@ void ksu_selinux_hide_drop_backup_if_unused()
          backup_sepolicy = NULL;
      }
  #elif defined(KSU_COMPAT_USE_SELINUX_STATE)
@@ -248,7 +281,7 @@ index ca8d762..2b1d3d0 100644
          pr_info("selinux_hide is not enabled - drop backup_policydb\n");
          sidtab_destroy(backup_sidtab);
          kfree(backup_sidtab);
-@@ -962,7 +1139,7 @@ void ksu_selinux_hide_drop_backup_if_unused()
+@@ -962,7 +1172,7 @@ void ksu_selinux_hide_drop_backup_if_unused()
          backup_sidtab = NULL;
      }
  #else
