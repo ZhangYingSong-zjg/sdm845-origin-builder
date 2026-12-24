@@ -1,5 +1,5 @@
 diff --git a/kernel/feature/selinux_hide.c b/kernel/feature/selinux_hide.c
-index ca8d762..da16e63 100644
+index ca8d762..447cf61 100644
 --- a/kernel/feature/selinux_hide.c
 +++ b/kernel/feature/selinux_hide.c
 @@ -1,5 +1,12 @@
@@ -35,29 +35,10 @@ index ca8d762..da16e63 100644
  #endif
  
  #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 18, 0)
-@@ -549,6 +559,188 @@ call_orig:
- #endif
+@@ -237,6 +247,34 @@ static inline u32 current_sid(void)
  }
+ #endif
  
-+/*
-+ * inode_setxattr hiding, ported to the 4.9 SELinux layout.
-+ *
-+ * The 4.9 tree has no ksu_lsm_hook() helper and its SELinux hook list uses
-+ * security_hook_heads + list_head.  Patch the SELinux inode_setxattr entry
-+ * directly, in the same way the setprocattr hook above is installed.
-+ *
-+ * KernelSU-only contexts exist in the live policy but not in the original
-+ * (backup) policy.  Validating the requested context against both policies
-+ * makes such a context return -EINVAL instead of -EACCES at relabelto,
-+ * which is what leaks their existence to app_zygote.
-+ */
-+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 10, 0) &&                                                                   \
-+    (LINUX_VERSION_CODE >= KERNEL_VERSION(4, 2, 0) || defined(KSU_COMPAT_HAS_LIST_OF_LSM_HOOKS))
-+typedef int (*inode_setxattr_fn)(struct dentry *dentry, const char *name, const void *value, size_t size, int flags);
-+static inode_setxattr_fn ksu_orig_selinux_inode_setxattr;
-+static uintptr_t selinux_inode_setxattr_hook_ptr = 0;
-+static int (*inode_doinit_with_dentry_fn)(struct inode *inode, struct dentry *dentry);
-+
 +static bool ksu_selinux_context_has_type(const void *value, size_t size, const char *type)
 +{
 +    const char *s = value;
@@ -85,6 +66,57 @@ index ca8d762..da16e63 100644
 +
 +    return i + tlen == size || s[i + tlen] == ':' || s[i + tlen] == '\0';
 +}
++
+ static ssize_t my_write_context(struct file *file, char *buf, size_t size)
+ {
+     // apply to all app uids
+@@ -252,6 +290,13 @@ static ssize_t my_write_context(struct file *file, char *buf, size_t size)
+     if (length)
+         goto out;
+ 
++    // The userdebug ROM's original policy contains adbroot. Do not expose it
++    // to app context-validity probes.
++    if (ksu_selinux_context_has_type(buf, size, "adbroot")) {
++        length = -EINVAL;
++        goto out;
++    }
++
+ #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0) || defined(KSU_COMPAT_HAS_SELINUX_POLICY_STRUCT)
+     length = security_context_to_sid_with_policy(backup_sepolicy, buf, size, &sid, SECSID_NULL, GFP_KERNEL, NULL, NULL);
+     if (length) {
+@@ -469,6 +514,10 @@ int __nocfi ksu_handle_selinux_setprocattr(struct task_struct *p, char *name, vo
+     if (error)
+         return error;
+ 
++    // Hide the userdebug ROM's adbroot domain from app attr/current probes.
++    if (ksu_selinux_context_has_type(value, size, "adbroot"))
++        return -EINVAL;
++
+     /* Obtain a SID for the context, if one was specified. */
+     if (size && str[0] && str[0] != '\n') {
+         if (str[size - 1] == '\n') {
+@@ -549,6 +598,160 @@ call_orig:
+ #endif
+ }
+ 
++/*
++ * inode_setxattr hiding, ported to the 4.9 SELinux layout.
++ *
++ * The 4.9 tree has no ksu_lsm_hook() helper and its SELinux hook list uses
++ * security_hook_heads + list_head.  Patch the SELinux inode_setxattr entry
++ * directly, in the same way the setprocattr hook above is installed.
++ *
++ * KernelSU-only contexts exist in the live policy but not in the original
++ * (backup) policy.  Validating the requested context against both policies
++ * makes such a context return -EINVAL instead of -EACCES at relabelto,
++ * which is what leaks their existence to app_zygote.
++ */
++#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 10, 0) &&                                                                   \
++    (LINUX_VERSION_CODE >= KERNEL_VERSION(4, 2, 0) || defined(KSU_COMPAT_HAS_LIST_OF_LSM_HOOKS))
++typedef int (*inode_setxattr_fn)(struct dentry *dentry, const char *name, const void *value, size_t size, int flags);
++static inode_setxattr_fn ksu_orig_selinux_inode_setxattr;
++static uintptr_t selinux_inode_setxattr_hook_ptr = 0;
++static int (*inode_doinit_with_dentry_fn)(struct inode *inode, struct dentry *dentry);
 +
 +static int __nocfi my_selinux_inode_setxattr(struct dentry *dentry, const char *name, const void *value, size_t size,
 +                                             int flags)
@@ -224,7 +256,7 @@ index ca8d762..da16e63 100644
  typedef int (*sel_open_handle_status_fn)(struct inode *inode, struct file *filp);
  static sel_open_handle_status_fn orig_sel_open_handle_status, *sel_open_handle_status_slot;
  static int my_sel_open_handle_status(struct inode *inode, struct file *filp)
-@@ -635,6 +827,10 @@ static void ksu_selinux_hide_unhook()
+@@ -635,6 +838,10 @@ static void ksu_selinux_hide_unhook()
  #else
      stop_machine(ksu_unregister_setprocattr_lsm_hook, NULL, NULL);
  #endif
@@ -235,7 +267,7 @@ index ca8d762..da16e63 100644
  }
  
  extern void ksu_register_setprocattr_lsm_hook();
-@@ -665,6 +861,10 @@ static int ksu_selinux_hide_enable()
+@@ -665,6 +872,10 @@ static int ksu_selinux_hide_enable()
      }
  #endif
  
@@ -246,7 +278,7 @@ index ca8d762..da16e63 100644
  #ifndef KSU_COMPAT_HAS_SUSFS_FEATURE_SELINUX_HIDE
      hook_selinux_status_open();
  #endif
-@@ -823,6 +1023,16 @@ out:
+@@ -823,6 +1034,16 @@ out:
      stop_machine(ksu_register_setprocattr_lsm_hook, NULL, NULL);
  #endif // #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0)
  
@@ -263,7 +295,7 @@ index ca8d762..da16e63 100644
  #endif // #ifndef KSU_COMPAT_HAS_SUSFS_FEATURE_SELINUX_HIDE
  
      return 0;
-@@ -944,7 +1154,7 @@ void ksu_selinux_hide_drop_backup_if_unused()
+@@ -944,7 +1165,7 @@ void ksu_selinux_hide_drop_backup_if_unused()
  {
      mutex_lock(&selinux_hide_mutex);
  #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0) || defined(KSU_COMPAT_HAS_SELINUX_POLICY_STRUCT)
@@ -272,7 +304,7 @@ index ca8d762..da16e63 100644
          pr_info("selinux_hide is not enabled - drop backup_sepolicy\n");
          sidtab_destroy(backup_sepolicy->sidtab);
          kfree(backup_sepolicy->sidtab);
-@@ -952,7 +1162,7 @@ void ksu_selinux_hide_drop_backup_if_unused()
+@@ -952,7 +1173,7 @@ void ksu_selinux_hide_drop_backup_if_unused()
          backup_sepolicy = NULL;
      }
  #elif defined(KSU_COMPAT_USE_SELINUX_STATE)
@@ -281,7 +313,7 @@ index ca8d762..da16e63 100644
          pr_info("selinux_hide is not enabled - drop backup_policydb\n");
          sidtab_destroy(backup_sidtab);
          kfree(backup_sidtab);
-@@ -962,7 +1172,7 @@ void ksu_selinux_hide_drop_backup_if_unused()
+@@ -962,7 +1183,7 @@ void ksu_selinux_hide_drop_backup_if_unused()
          backup_sidtab = NULL;
      }
  #else
